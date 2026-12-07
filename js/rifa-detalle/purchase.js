@@ -25,22 +25,44 @@ function updateQuantity(delta) {
         document.getElementById('maxPerPersonWarning').style.display = 'block';
         Swal.fire('Límite alcanzado', `Máximo ${maxAllowed} boletos por persona en esta rifa`, 'warning');
     }
-}async function getRandomAvailableTickets(quantity) {
+}
+// 🔥 1. Obtener números disponibles CON PAGINACIÓN COMPLETA (sin límite de 1000)
+async function getRandomAvailableTickets(quantity) {
     if (!currentRaffle) return null;
     
-    // Obtener TODOS los boletos que NO están disponibles (confirmed, pending)
-    const { data: occupiedTickets, error } = await supabaseClient
-        .from('tickets')
-        .select('ticket_number')
-        .eq('raffle_id', currentRaffle.id)
-        .in('status', ['confirmed', 'pending']);  // ← Incluir pending es clave
+    let allOccupiedTickets = [];
+    let hasMore = true;
+    let page = 0;
+    const pageSize = 1000;
     
-    if (error) {
-        console.error('Error getting occupied tickets:', error);
-        return null;
+    while (hasMore) {
+        const from = page * pageSize;
+        const to = from + pageSize - 1;
+        
+        const { data: ticketsPage, error, count } = await supabaseClient
+            .from('tickets')
+            .select('ticket_number', { count: 'exact' })
+            .eq('raffle_id', currentRaffle.id)
+            .in('status', ['confirmed', 'pending'])
+            .range(from, to);
+        
+        if (error) {
+            console.error('Error getting occupied tickets:', error);
+            return null;
+        }
+        
+        if (ticketsPage && ticketsPage.length > 0) {
+            allOccupiedTickets = allOccupiedTickets.concat(ticketsPage);
+        }
+        
+        if (!count || allOccupiedTickets.length >= count || !ticketsPage || ticketsPage.length === 0) {
+            hasMore = false;
+        } else {
+            page++;
+        }
     }
     
-    const occupiedNumbers = new Set(occupiedTickets.map(t => t.ticket_number));
+    const occupiedNumbers = new Set(allOccupiedTickets.map(t => t.ticket_number));
     const available = [];
     
     for (let i = 1; i <= currentRaffle.total_tickets; i++) {
@@ -51,13 +73,76 @@ function updateQuantity(delta) {
     
     if (available.length < quantity) return null;
     
-    // Algoritmo Fisher-Yates para mezclar
     for (let i = available.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
         [available[i], available[j]] = [available[j], available[i]];
     }
     
     return available.slice(0, quantity).map(num => num.toString().padStart(4, '0'));
+}
+
+// 🔥 2. Verifica disponibilidad justo antes de insertar
+async function areTicketsStillAvailable(ticketNumbers) {
+    if (!currentRaffle || !ticketNumbers || ticketNumbers.length === 0) return false;
+    
+    const numbersAsInt = ticketNumbers.map(n => parseInt(n, 10));
+    
+    const { data: occupied, error } = await supabaseClient
+        .from('tickets')
+        .select('ticket_number')
+        .eq('raffle_id', currentRaffle.id)
+        .in('ticket_number', numbersAsInt)
+        .in('status', ['confirmed', 'pending']);
+    
+    if (error) {
+        console.error('Error verificando disponibilidad:', error);
+        return false;
+    }
+    
+    return !occupied || occupied.length === 0;
+}
+
+// 🔥 3. Inserta tickets con reintentos automáticos y silenciosos
+async function insertTicketsWithRetry(ticketsBaseData, maxAttempts = 8) {
+    let lastError = null;
+    
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const randomNumbers = await getRandomAvailableTickets(currentQuantity);
+        if (!randomNumbers || randomNumbers.length < currentQuantity) {
+            return { success: false, reason: 'NO_AVAILABLE', error: null };
+        }
+        
+        const stillAvailable = await areTicketsStillAvailable(randomNumbers);
+        if (!stillAvailable) {
+            console.warn(`⚠️ Intento ${attempt}: números ya ocupados, reintentando...`);
+            await new Promise(r => setTimeout(r, 120 * attempt));
+            continue;
+        }
+        
+        const ticketsData = randomNumbers.map(ticketNumber => ({
+            ...ticketsBaseData,
+            ticket_number: parseInt(ticketNumber, 10)
+        }));
+        
+        const { error: insertError } = await supabaseClient
+            .from('tickets')
+            .insert(ticketsData);
+        
+        if (!insertError) {
+            return { success: true, ticketNumbers: randomNumbers, error: null };
+        }
+        
+        if (insertError.code === '23505') {
+            console.warn(`⚠️ Intento ${attempt}: colisión en BD, reintentando...`);
+            lastError = insertError;
+            await new Promise(r => setTimeout(r, 150 * attempt));
+            continue;
+        }
+        
+        return { success: false, reason: 'OTHER', error: insertError };
+    }
+    
+    return { success: false, reason: 'EXHAUSTED', error: lastError };
 }
 
 async function uploadVoucher(ticketNumbers, userId) {
@@ -166,7 +251,6 @@ function acceptTerms() {
         position: 'top-end'
     });
 }
-
 async function confirmPurchase() {
     // Verificar que los términos hayan sido aceptados (checkbox marcado)
     const termsCheckbox = document.getElementById('termsCheckbox');
@@ -221,8 +305,9 @@ async function confirmPurchase() {
         return;
     }
     
-    const randomNumbers = await getRandomAvailableTickets(currentQuantity);
-    if (!randomNumbers) {
+    // Reserva preliminar: verificar que haya suficientes disponibles
+    const preliminaryNumbers = await getRandomAvailableTickets(currentQuantity);
+    if (!preliminaryNumbers) {
         Swal.fire('Sin boletos disponibles', 'No hay suficientes boletos disponibles en este momento', 'error');
         return;
     }
@@ -230,12 +315,13 @@ async function confirmPurchase() {
     showButtonLoading('btnConfirm', 'Procesando...');
     
     try {
-        const voucherUrl = await uploadVoucher(randomNumbers, fullPhone);
+        // Subir comprobante una sola vez (no depende de números específicos)
+        const voucherUrl = await uploadVoucher(preliminaryNumbers, fullPhone);
         if (!voucherUrl) throw new Error('No se pudo subir el comprobante');
         
-        const ticketsData = randomNumbers.map(ticketNumber => ({
+        // Datos base de cada ticket (sin número, se asigna en el retry)
+        const ticketsBaseData = {
             raffle_id: currentRaffle.id,
-            ticket_number: parseInt(ticketNumber),
             user_name: nombre,
             user_phone: fullPhone,
             payment_method: currentPaymentMethod.bank_name,
@@ -244,21 +330,27 @@ async function confirmPurchase() {
             status: 'pending',
             purchase_date: new Date(),
             created_at: new Date()
-        }));
+        };
         
-             const { error: ticketsError } = await supabaseClient
-            .from('tickets')
-            .insert(ticketsData);
+        // 🔥 INSERTAR CON REINTENTOS AUTOMÁTICOS (silenciosos)
+        const result = await insertTicketsWithRetry(ticketsBaseData, 8);
         
-        // 🔥 NUEVO MANEJO DE ERROR PARA DUPLICADOS
-        if (ticketsError) {
-            // El código 23505 significa "Unique Violation" (número duplicado)
-            if (ticketsError.code === '23505') {
-                throw new Error('DUPLICADO');
+        if (!result.success) {
+            if (result.reason === 'NO_AVAILABLE') {
+                Swal.fire({
+                    icon: 'info',
+                    title: 'Sin disponibilidad',
+                    text: 'No hay suficientes boletos disponibles en este momento. Por favor intenta con una cantidad menor.',
+                    confirmButtonText: 'Entendido'
+                });
+            } else {
+                console.error('Error insertando tickets:', result.error);
+                Swal.fire('Error', 'No se pudo procesar la compra. Intenta de nuevo.', 'error');
             }
-            throw ticketsError;
+            return;
         }
         
+        // Actualizar contador de la rifa
         const newSoldTickets = currentRaffle.sold_tickets + currentQuantity;
         await supabaseClient
             .from('raffles')
@@ -278,7 +370,7 @@ async function confirmPurchase() {
         Swal.fire({
             icon: 'success',
             title: '¡Compra Registrada!',
-            html: `<strong>✅ ¡Gracias ${nombre}!</strong><br><br>🎫 <strong>Boletos:</strong> ${randomNumbers.join(', ')}<br><br>📱 Tu compra está pendiente de verificación.`,
+            html: `<strong>✅ ¡Gracias ${nombre}!</strong><br><br>🎫 <strong>Boletos:</strong> ${result.ticketNumbers.join(', ')}<br><br>📱 Tu compra está pendiente de verificación.`,
             confirmButtonText: 'Aceptar',
             confirmButtonColor: '#1c8200'
         });
@@ -304,22 +396,9 @@ async function confirmPurchase() {
         
         if (currentUser) await loadAdminData();
         
-        } catch (error) {
+    } catch (error) {
         console.error('Error saving purchase:', error);
-        
-        // 🔥 SI EL ERROR ES POR DUPLICADO, AVISAR AL USUARIO
-        if (error.message === 'DUPLICADO') {
-            Swal.fire({
-                icon: 'warning',
-                title: '¡Número ocupado!',
-                text: 'Alguien más acaba de comprar uno de los números que seleccionaste. Por favor, intenta de nuevo.',
-                confirmButtonText: 'Reintentar'
-            });
-            // Opcional: Recargar la página para que vea los números actualizados
-            // location.reload(); 
-        } else {
-            Swal.fire('Error', 'No se pudo procesar la compra', 'error');
-        }
+        Swal.fire('Error', 'No se pudo procesar la compra. Intenta de nuevo.', 'error');
     } finally {
         hideButtonLoading('btnConfirm');
     }
